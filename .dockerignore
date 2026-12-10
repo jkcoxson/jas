@@ -1,0 +1,7 @@
+.git
+target
+ipas
+jas.db*
+jas.toml
+.env
+**/.DS_Store

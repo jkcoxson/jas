@@ -14,3 +14,7 @@ target/
 ipas
 jas.db*
 jas.toml
+.env
+
+# Docker stuff
+data/
