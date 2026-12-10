@@ -97,6 +97,21 @@ JAS_SECRET_KEY=<32-byte-hex> ./jas
 
 The `JAS_SECRET_KEY` flag is optional but protects your data locally. You can build the project yourself or download a prebuilt binary from [GitHub Actions](https://github.com/jkcoxson/jas/actions).
 
+### Docker
+
+```bash
+echo "JAS_SECRET_KEY=$(openssl rand -hex 32)" > .env  # once; keep it safe
+mkdir -p data && sudo chown 10001:10001 data
+docker compose up -d --build
+```
+
+The portal listens on port 3000, and data lives in the `jas-data` volume.
+Compose uses host networking so mDNS works, which needs a Linux host. Elsewhere,
+replace `network_mode: host` with `ports: ["3000:3000"]` and register devices by
+IP.
+
+Running JAS in Docker has only been tested on Linux so far.
+
 ---
 
 ## Architecture

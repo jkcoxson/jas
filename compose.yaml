@@ -1,0 +1,10 @@
+services:
+  jas:
+    build: .
+    image: jas
+    network_mode: host
+    environment:
+      JAS_SECRET_KEY: ${JAS_SECRET_KEY:?generate one with `openssl rand -hex 32`}
+    volumes:
+      - ./data:/var/lib/jas
+    restart: unless-stopped
