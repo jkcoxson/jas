@@ -270,10 +270,8 @@ pub async fn build_anisette_provider(
         .await
         .map_err(|e| anyhow::anyhow!("Anisette storage load failed: {e}"))?;
 
-    Ok(RemoteV3AnisetteProvider::default()
-        .map_err(|e| anyhow::anyhow!("Anisette init failed: {e}"))?
-        .set_url(anisette_url)
-        .set_storage(Box::new(storage)))
+    RemoteV3AnisetteProvider::new(anisette_url, Box::new(storage), "0".to_string())
+        .map_err(|e| anyhow::anyhow!("Anisette init failed: {e}"))
 }
 
 pub async fn restore_account(

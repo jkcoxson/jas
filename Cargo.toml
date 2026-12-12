@@ -76,7 +76,7 @@ uuid = { version = "1", features = ["v4", "serde"], optional = true }
 anyhow = { version = "1", optional = true }
 sha2 = { version = "0.11", optional = true }
 hex = { version = "0.4", optional = true }
-rootcause = { version = "0.12", optional = true }
+rootcause = { version = "0.13", optional = true }
 mdns-sd = { version = "0.13", optional = true }
 plist = { version = "1", optional = true }
 zip = { version = "2", default-features = false, features = [
