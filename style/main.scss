@@ -338,6 +338,41 @@ body {
 .job-done    { background: #166534; color: #dcfce7; }
 .job-failed  { background: #7f1d1d; color: #fca5a5; }
 
+.queue-table-wrap {
+  overflow-x: auto;
+
+  td { vertical-align: top; }
+}
+
+.job-details {
+  margin-top: 6px;
+  min-width: 7rem;
+  max-width: 24rem;
+
+  summary {
+    width: fit-content;
+    color: var(--muted);
+    cursor: pointer;
+
+    &:hover { color: var(--text); }
+    &:focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; }
+  }
+}
+
+.job-details-content {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  max-height: 18rem;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+
+  p { margin: 0; }
+  p + p { margin-top: 8px; }
+}
+
 // Utilities
 .mono { font-family: "SF Mono", Menlo, monospace; }
 .version { color: var(--muted); font-size: 12px; }
