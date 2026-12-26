@@ -29,7 +29,6 @@ web-sys = { version = "0.3", features = [
   "File",
   "FileList",
   "FileReader",
-  "HtmlAnchorElement",
   "HtmlElement",
   "HtmlInputElement",
   "Window",
@@ -39,9 +38,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1" }
 chrono = { version = "0.4", features = ["serde"] }
 thiserror = { version = "2" }
-base64 = { version = "0.22" }
+base64 = { version = "0.23" }
 
 # SSR-only
+apple-codesign-quick = { version = "0.2", optional = true }
 isideload = { git = "https://github.com/nab138/isideload", optional = true, default-features = false, features = [
   "install",
   "tokio-mt",
@@ -58,7 +58,7 @@ idevice = { version = "0.1.61", optional = true, features = [
   "remote_pairing",
   "rsd",
 ] }
-sqlx = { version = "0.8", features = [
+sqlx = { version = "0.9", features = [
   "sqlite",
   "runtime-tokio",
   "macros",
@@ -69,17 +69,17 @@ tracing = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", features = [
   "env-filter",
 ], optional = true }
-aes-gcm = { version = "0.10", optional = true }
-rand = { version = "0.8", optional = true }
-toml = { version = "0.8", optional = true }
+aes-gcm = { version = "0.11", optional = true }
+rand = { version = "0.10", optional = true }
+toml = { version = "1.1", optional = true }
 uuid = { version = "1", features = ["v4", "serde"], optional = true }
 anyhow = { version = "1", optional = true }
 sha2 = { version = "0.11", optional = true }
 hex = { version = "0.4", optional = true }
 rootcause = { version = "0.13", optional = true }
-mdns-sd = { version = "0.13", optional = true }
+mdns-sd = { version = "0.23", optional = true }
 plist = { version = "1", optional = true }
-zip = { version = "2", default-features = false, features = [
+zip = { version = "9", default-features = false, features = [
   "deflate",
 ], optional = true }
 
@@ -92,6 +92,7 @@ hydrate = [
   "dep:web-sys",
 ]
 ssr = [
+  "dep:apple-codesign-quick",
   "dep:axum",
   "dep:tokio",
   "dep:leptos_axum",
