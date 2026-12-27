@@ -3,17 +3,8 @@ use std::collections::HashSet;
 use leptos::prelude::*;
 use leptos_router::components::A;
 
+use crate::app::components::{JobStage, LocalTimestamp};
 use crate::app::{list_jobs, CancelJob, DeleteJob, QueueEntry};
-
-fn format_ts(ts: Option<i64>) -> String {
-    match ts {
-        Some(ts) => chrono::DateTime::from_timestamp(ts, 0)
-            .unwrap_or_default()
-            .format("%Y-%m-%d %H:%M")
-            .to_string(),
-        None => "-".to_string(),
-    }
-}
 
 fn status_badge(status: &str) -> (&'static str, &str) {
     match status {
@@ -133,11 +124,7 @@ pub fn Queue() -> impl IntoView {
                                                         let (badge_class, status_label) = status_badge(&j.status);
                                                         let status_label = status_label.to_string();
                                                         let progress = j.progress;
-                                                        let stage = j.stage.filter(|s| !s.trim().is_empty()).map(|s| {
-                                                            s.strip_prefix("Verified; expires ")
-                                                                .map(|expiry| format!("Profile verified. Expires {expiry}"))
-                                                                .unwrap_or(s)
-                                                        });
+                                                        let stage = j.stage.filter(|s| !s.trim().is_empty());
                                                         let error = j.error.filter(|e| !e.trim().is_empty());
                                                         let has_details = stage.is_some() || error.is_some();
                                                         let details_id = j.id.clone();
@@ -188,7 +175,7 @@ pub fn Queue() -> impl IntoView {
                                                                             }>"Details"</summary>
                                                                             <div class="job-details-content">
                                                                                 {stage.map(|stage| view! {
-                                                                                    <p>{stage}</p>
+                                                                                    <p><JobStage stage=stage /></p>
                                                                                 })}
                                                                                 {error.map(|error| view! {
                                                                                     <p class="error">{error}</p>
@@ -197,8 +184,8 @@ pub fn Queue() -> impl IntoView {
                                                                         </details>
                                                                     })}
                                                                 </td>
-                                                                <td>{format_ts(j.started_at)}</td>
-                                                                <td>{format_ts(j.finished_at)}</td>
+                                                                <td><LocalTimestamp timestamp=j.started_at /></td>
+                                                                <td><LocalTimestamp timestamp=j.finished_at /></td>
                                                                 <td>
                                                                     {is_active.then(|| view! {
                                                                         <button

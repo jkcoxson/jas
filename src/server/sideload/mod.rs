@@ -96,14 +96,14 @@ fn previous_expiry(
         .max()
 }
 
-fn verify_refreshed_profile(
+fn verify_installed_profile(
     expected: &ProfileDetails,
     previous: Option<chrono::DateTime<chrono::Utc>>,
     installed: &[ProfileDetails],
 ) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
     anyhow::ensure!(
         expected.expires_at > chrono::Utc::now(),
-        "The refreshed profile is already expired"
+        "The provisioning profile is already expired"
     );
     if let Some(previous) = previous {
         anyhow::ensure!(
@@ -117,7 +117,7 @@ fn verify_refreshed_profile(
             && p.application_id == expected.application_id
             && p.team_id == expected.team_id
             && p.expires_at == expected.expires_at),
-        "The refreshed profile was not found on the device"
+        "The expected provisioning profile was not found on the device"
     );
     Ok(expected.expires_at)
 }
@@ -669,10 +669,10 @@ pub async fn install_ipa(
     device_udid: &str,
     encrypted_pairing: &[u8],
     ipa_path: &str,
-    verify_refresh: bool,
+    require_newer_profile: bool,
     anisette_url: &str,
     progress_cb: impl Fn(u64, &'static str) + Send + 'static,
-) -> anyhow::Result<(String, Option<chrono::DateTime<chrono::Utc>>)> {
+) -> anyhow::Result<(String, chrono::DateTime<chrono::Utc>)> {
     let db_storage = DbStorage::load(pool.clone(), &account_storage_prefix(apple_id))
         .await
         .map_err(|e| anyhow::anyhow!("Storage load failed: {e}"))?;
@@ -717,13 +717,12 @@ pub async fn install_ipa(
         .await
         .map_err(|e| anyhow::anyhow!("sign_app failed: {e}"))?;
 
-    let refresh_profile = if verify_refresh {
-        let bytes = tokio::fs::read(signed_path.join("embedded.mobileprovision")).await?;
-        let expected = profile_details(&bytes)?;
+    let bytes = tokio::fs::read(signed_path.join("embedded.mobileprovision")).await?;
+    let expected = profile_details(&bytes)?;
+    let previous = if require_newer_profile {
         let mut misagent = MisagentClient::connect_rsd(&mut handle, &mut handshake).await
             .map_err(|e| anyhow::anyhow!("Misagent connect failed: {e:?}"))?;
-        let previous = previous_expiry(&expected, &installed_profiles(&mut misagent).await?);
-        Some((expected, previous))
+        previous_expiry(&expected, &installed_profiles(&mut misagent).await?)
     } else {
         None
     };
@@ -824,14 +823,19 @@ pub async fn install_ipa(
         .await
         .map_err(|e| anyhow::anyhow!("instproxy install failed: {e:?}"))?;
 
-    let verified_expiry = if let Some((expected, previous)) = refresh_profile {
-        let mut misagent = MisagentClient::connect_rsd(&mut handle, &mut handshake).await
-            .map_err(|e| anyhow::anyhow!("Misagent connect failed: {e:?}"))?;
-        let installed = installed_profiles(&mut misagent).await?;
-        Some(verify_refreshed_profile(&expected, previous, &installed)?)
-    } else {
-        None
-    };
+    progress_cb(100, "verifying");
+    let apps = instproxy
+        .get_apps(None, Some(vec![real_bundle_id.clone()]))
+        .await
+        .map_err(|e| anyhow::anyhow!("Could not verify the installed app: {e:?}"))?;
+    anyhow::ensure!(
+        apps.contains_key(&real_bundle_id),
+        "The installed app was not found on the device"
+    );
+    let mut misagent = MisagentClient::connect_rsd(&mut handle, &mut handshake).await
+        .map_err(|e| anyhow::anyhow!("Misagent connect failed: {e:?}"))?;
+    let installed = installed_profiles(&mut misagent).await?;
+    let verified_expiry = verify_installed_profile(&expected, previous, &installed)?;
 
     info!("Install complete");
     Ok((real_bundle_id, verified_expiry))
@@ -910,7 +914,7 @@ pub async fn refresh_provisioning_profile(
 
     let installed = installed_profiles(&mut misagent).await
         .map_err(|e| RefreshVerificationError(e.to_string()))?;
-    let expires_at = verify_refreshed_profile(&expected, previous, &installed)
+    let expires_at = verify_installed_profile(&expected, previous, &installed)
         .map_err(|e| RefreshVerificationError(e.to_string()))?;
     info!("Refresh verified; expires {expires_at}");
     Ok(expires_at)

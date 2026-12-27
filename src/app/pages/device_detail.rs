@@ -1,7 +1,7 @@
 use leptos::prelude::*;
 use leptos_router::hooks::use_params_map;
 
-use crate::app::components::{confirm, round_up_duration};
+use crate::app::components::{confirm, round_up_duration, JobStage};
 use crate::app::{
     ChangeDeviceIp, DeleteApp, ReconcileApps, RefreshApp, RefreshDevice,
     ReimportPairing, SetRefreshEnabled, get_device_info, job_status, list_accounts, list_apps,
@@ -985,7 +985,7 @@ fn JobProgress(
                                             stage
                                                 .map(|s| {
                                                     view! {
-                                                        <span class="job-stage">" - " {s}</span>
+                                                        <span class="job-stage">" - " <JobStage stage=s /></span>
                                                     }
                                                 })
                                         })}

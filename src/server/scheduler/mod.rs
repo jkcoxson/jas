@@ -319,9 +319,7 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
         },
     )
     .await?;
-    if let Some(expires_at) = verified_expiry {
-        let stage = format!("Verified; expires {expires_at}");
-        let _ = db::update_job_progress(&state.db, &req.job_id, 100, &stage).await;
-    }
+    let stage = format!("Verified; expires {verified_expiry}");
+    let _ = db::update_job_progress(&state.db, &req.job_id, 100, &stage).await;
     Ok(bundle_id)
 }
