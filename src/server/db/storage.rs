@@ -88,12 +88,14 @@ impl SideloadingStorage for DbStorage {
         Ok(cache.get(&scoped).cloned())
     }
 
-    fn delete(&self, key: &str) -> Result<(), rootcause::Report> {
+    fn delete(&self, key: &str) -> Result<bool, rootcause::Report> {
         let scoped = self.scoped_key(key);
-        {
+        let existed = {
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-            cache.remove(&scoped);
-        }
-        self.write_through(&scoped, None)
+            cache.remove(&scoped).is_some()
+        };
+
+        self.write_through(&scoped, None)?;
+        Ok(existed)
     }
 }

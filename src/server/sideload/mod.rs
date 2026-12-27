@@ -606,7 +606,6 @@ pub async fn install_ipa(
         .sign_app(
             PathBuf::from(ipa_path),
             Some(team),
-            true,
             None::<fn(f32) -> std::future::Ready<()>>,
             None,
             None,
