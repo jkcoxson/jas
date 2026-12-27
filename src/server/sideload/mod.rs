@@ -575,9 +575,16 @@ pub struct IpaInfo {
     pub version: Option<String>,
 }
 
-pub fn read_ipa_info(ipa_bytes: &[u8]) -> anyhow::Result<IpaInfo> {
-    use std::io::Read;
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(ipa_bytes))
+pub fn read_ipa_info_from_path(path: &Path) -> anyhow::Result<IpaInfo> {
+    use std::io::{Read, Seek};
+
+    let mut file = std::fs::File::open(path)?;
+    anyhow::ensure!(file.metadata()?.len() > 0, "IPA file is empty");
+    let mut magic = [0; 4];
+    file.read_exact(&mut magic)?;
+    anyhow::ensure!(magic == [0x50, 0x4B, 0x03, 0x04], "File does not look like a valid IPA");
+    file.rewind()?;
+    let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| anyhow::anyhow!("IPA is not a valid zip: {e}"))?;
 
     // Find Payload/<Something>.app/Info.plist (only the top-level one).

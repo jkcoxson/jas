@@ -161,7 +161,10 @@ pub async fn run_workers(state: AppState, mut rx: mpsc::Receiver<JobRequest>) {
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(workers));
 
     while let Some(req) = rx.recv().await {
-        let permit = semaphore.clone().acquire_owned().await.unwrap();
+        let permit = tokio::select! {
+            permit = semaphore.clone().acquire_owned() => permit.unwrap(),
+            _ = wait_for_cancellation(&state, &req.job_id) => continue,
+        };
         let state = state.clone();
 
         tokio::spawn(async move {
@@ -279,7 +282,7 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
     }
 
     let ipa_path = match &req.kind {
-        JobKind::Install { ipa_path } => ipa_path.clone(),
+        JobKind::Install { ipa_path, .. } => ipa_path.clone(),
         JobKind::Refresh => {
             let app = db::get_app(&state.db, &req.app_id)
                 .await?

@@ -242,8 +242,8 @@ pub async fn get_app(pool: &SqlitePool, id: &str) -> sqlx::Result<Option<AppRow>
 /// when a conflict occurs and the pre-existing row's id is kept).
 /// installed_at isn't updated until confirmed install
 #[allow(clippy::too_many_arguments)]
-pub async fn upsert_app(
-    pool: &SqlitePool,
+pub async fn upsert_app<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
     id: &str,
     device_id: &str,
     bundle_id: &str,
@@ -269,7 +269,7 @@ pub async fn upsert_app(
         ipa_path,
         account_id
     )
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await?;
     Ok(actual_id)
 }
@@ -485,14 +485,19 @@ pub async fn update_job_progress(
     Ok(())
 }
 
-pub async fn insert_job(pool: &SqlitePool, id: &str, app_id: &str, kind: &str) -> sqlx::Result<()> {
+pub async fn insert_job<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    id: &str,
+    app_id: &str,
+    kind: &str,
+) -> sqlx::Result<()> {
     sqlx::query!(
         "INSERT INTO jobs (id, app_id, kind, status) VALUES (?, ?, ?, 'queued')",
         id,
         app_id,
         kind
     )
-    .execute(pool)
+    .execute(executor)
     .await?;
     Ok(())
 }

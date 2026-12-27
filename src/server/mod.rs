@@ -5,6 +5,7 @@ pub mod mdns;
 pub mod scheduler;
 pub mod sideload;
 pub mod state;
+pub mod upload;
 
 #[derive(serde::Deserialize)]
 pub struct CertificateDownload {

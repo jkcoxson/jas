@@ -35,7 +35,11 @@ pub struct JobRequest {
 }
 
 pub enum JobKind {
-    Install { ipa_path: String },
+    Install {
+        ipa_path: String,
+        // Dropping a queued or running temporary install removes its IPA.
+        temporary_file: Option<tempfile::TempPath>,
+    },
     Refresh,
 }
 

@@ -2124,6 +2124,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "console_error_panic_hook",
+ "futures-util",
  "hex",
  "idevice",
  "isideload",
@@ -2141,6 +2142,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "sqlx",
+ "tempfile",
  "thiserror 2.0.24",
  "tokio",
  "toml",
@@ -2148,6 +2150,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
  "web-sys",
  "zip",
 ]
