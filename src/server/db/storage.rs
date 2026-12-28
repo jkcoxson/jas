@@ -33,12 +33,12 @@ impl DbStorage {
         format!("{}/{}", self.prefix, key)
     }
 
-    fn write_through(&self, key: &str, value: Option<&str>) -> Result<(), rootcause::Report> {
+    fn write_through(&self, key: &str, value: Option<&str>) -> Result<u64, rootcause::Report> {
         let pool = self.pool.clone();
         let key = key.to_string();
         let value = value.map(str::to_string);
 
-        let join = std::thread::spawn(move || -> Result<(), String> {
+        let join = std::thread::spawn(move || -> Result<u64, String> {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -53,12 +53,12 @@ impl DbStorage {
                     )
                     .execute(&pool)
                     .await
-                    .map(|_| ())
+                    .map(|result| result.rows_affected())
                 } else {
                     sqlx::query!("DELETE FROM sideload_storage WHERE key = ?", key)
                         .execute(&pool)
                         .await
-                        .map(|_| ())
+                        .map(|result| result.rows_affected())
                 }
                 .map_err(|e| format!("sqlx: {e}"))
             })
@@ -66,20 +66,17 @@ impl DbStorage {
 
         join.join()
             .map_err(|_| rootcause::report!("DbStorage write thread panicked"))?
-            .map_err(|e| rootcause::report!("DbStorage write-through failed: {e}"))?;
-
-        Ok(())
+            .map_err(|e| rootcause::report!("DbStorage write-through failed: {e}"))
     }
 }
 
 impl SideloadingStorage for DbStorage {
     fn store(&self, key: &str, value: &str) -> Result<(), rootcause::Report> {
         let scoped = self.scoped_key(key);
-        {
-            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-            cache.insert(scoped.clone(), value.to_string());
-        }
-        self.write_through(&scoped, Some(value))
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        self.write_through(&scoped, Some(value))?;
+        cache.insert(scoped, value.to_string());
+        Ok(())
     }
 
     fn retrieve(&self, key: &str) -> Result<Option<String>, rootcause::Report> {
@@ -88,12 +85,11 @@ impl SideloadingStorage for DbStorage {
         Ok(cache.get(&scoped).cloned())
     }
 
-    fn delete(&self, key: &str) -> Result<(), rootcause::Report> {
+    fn delete(&self, key: &str) -> Result<bool, rootcause::Report> {
         let scoped = self.scoped_key(key);
-        {
-            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-            cache.remove(&scoped);
-        }
-        self.write_through(&scoped, None)
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let deleted = self.write_through(&scoped, None)? > 0;
+        cache.remove(&scoped);
+        Ok(deleted)
     }
 }

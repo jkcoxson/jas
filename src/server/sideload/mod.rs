@@ -25,7 +25,8 @@ use isideload::{
         teams::TeamsApi,
     },
     sideload::{
-        builder::MaxCertsBehavior, sideloader::Sideloader, SideloaderBuilder, TeamSelection,
+        builder::{ExtensionsBehavior, ExtensionsBehaviorSelection, MaxCertsBehavior},
+        sideloader::Sideloader, SideloaderBuilder, TeamSelection,
     },
     util::{
         callbacks::{ExtensionsBehaviorCallbackBox, MaxCertsCallbackBox},
@@ -36,21 +37,108 @@ use std::io::Write;
 
 use crate::server::{crypto::Crypto, db::storage::DbStorage};
 
+#[derive(Debug, thiserror::Error)]
+#[error("Refresh verification failed: {0}")]
+pub struct RefreshVerificationError(String);
+
+struct ProfileDetails {
+    uuid: String,
+    application_id: String,
+    team_id: String,
+    expires_at: chrono::DateTime<chrono::Utc>,
+}
+
+fn profile_details(bytes: &[u8]) -> anyhow::Result<ProfileDetails> {
+    let profile = apple_codesign_quick::ProvisioningProfile::parse(bytes)
+        .map_err(|e| anyhow::anyhow!("Invalid provisioning profile: {e}"))?;
+    let uuid = profile
+        .plist()
+        .get("UUID")
+        .and_then(plist::Value::as_string)
+        .ok_or_else(|| anyhow::anyhow!("Profile has no UUID"))?;
+    let application_id = profile
+        .entitlements()
+        .get("application-identifier")
+        .and_then(plist::Value::as_string)
+        .ok_or_else(|| anyhow::anyhow!("Profile has no application identifier"))?;
+    let expiration = profile
+        .plist()
+        .get("ExpirationDate")
+        .and_then(plist::Value::as_date)
+        .ok_or_else(|| anyhow::anyhow!("Profile has no expiration date"))?;
+    Ok(ProfileDetails {
+        uuid: uuid.to_string(),
+        application_id: application_id.to_string(),
+        team_id: profile.team_id().to_string(),
+        expires_at: std::time::SystemTime::from(expiration).into(),
+    })
+}
+
+async fn installed_profiles(client: &mut MisagentClient) -> anyhow::Result<Vec<ProfileDetails>> {
+    let profiles = client
+        .copy_all()
+        .await
+        .map_err(|e| anyhow::anyhow!("Reading installed profiles failed: {e:?}"))?;
+    Ok(profiles
+        .iter()
+        .filter_map(|bytes| profile_details(bytes).ok())
+        .collect())
+}
+
+fn previous_expiry(
+    expected: &ProfileDetails,
+    installed: &[ProfileDetails],
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    installed
+        .iter()
+        .filter(|p| p.application_id == expected.application_id && p.team_id == expected.team_id)
+        .map(|p| p.expires_at)
+        .max()
+}
+
+fn verify_installed_profile(
+    expected: &ProfileDetails,
+    previous: Option<chrono::DateTime<chrono::Utc>>,
+    installed: &[ProfileDetails],
+) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
+    anyhow::ensure!(
+        expected.expires_at > chrono::Utc::now(),
+        "The provisioning profile is already expired"
+    );
+    if let Some(previous) = previous {
+        anyhow::ensure!(
+            expected.expires_at > previous,
+            "Profile expiration did not advance (previous: {previous}, received: {})",
+            expected.expires_at
+        );
+    }
+    anyhow::ensure!(
+        installed.iter().any(|p| p.uuid == expected.uuid
+            && p.application_id == expected.application_id
+            && p.team_id == expected.team_id
+            && p.expires_at == expected.expires_at),
+        "The expected provisioning profile was not found on the device"
+    );
+    Ok(expected.expires_at)
+}
+
 async fn open_cdtunnel(
     device_ip: &str,
+    port: i64,
     pairing_bytes: &[u8],
 ) -> anyhow::Result<(tcp::handle::AdapterHandle, RsdHandshake)> {
     let mut rpf = RpPairingFile::from_bytes(pairing_bytes)
         .map_err(|e| anyhow::anyhow!("Invalid pairing file: {e:?}"))?;
 
-    info!("Connecting to RPPairing at {device_ip}:49152");
+    let port = u16::try_from(port).map_err(|_| anyhow::anyhow!("Invalid Remote Pairing port: {port}"))?;
+    info!("Connecting to RPPairing at {device_ip}:{port}");
     let stream = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        tokio::net::TcpStream::connect((device_ip, 49152u16)),
+        tokio::net::TcpStream::connect((device_ip, port)),
     )
     .await
-    .map_err(|_| anyhow::anyhow!("TCP connect to {device_ip}:49152 timed out"))?
-    .map_err(|e| anyhow::anyhow!("TCP connect to {device_ip}:49152 failed: {e}"))?;
+    .map_err(|_| anyhow::anyhow!("TCP connect to {device_ip}:{port} timed out"))?
+    .map_err(|e| anyhow::anyhow!("TCP connect to {device_ip}:{port} failed: {e}"))?;
 
     let socket = RpPairingSocket::new(stream);
     let mut rpc = RemotePairingClient::new(socket, "jas");
@@ -109,11 +197,12 @@ async fn open_cdtunnel(
 async fn open_cdtunnel_preferring_mdns(
     manual_ip: &str,
     mdns_ip: Option<&str>,
+    port: i64,
     pairing_bytes: &[u8],
 ) -> anyhow::Result<(tcp::handle::AdapterHandle, RsdHandshake)> {
     if let Some(ip) = mdns_ip {
         if ip != manual_ip {
-            match open_cdtunnel(ip, pairing_bytes).await {
+            match open_cdtunnel(ip, port, pairing_bytes).await {
                 Ok(out) => return Ok(out),
                 Err(e) => {
                     info!("mDNS IP {ip} failed ({e}); falling back to manual IP {manual_ip}");
@@ -121,16 +210,17 @@ async fn open_cdtunnel_preferring_mdns(
             }
         }
     }
-    open_cdtunnel(manual_ip, pairing_bytes).await
+    open_cdtunnel(manual_ip, port, pairing_bytes).await
 }
 
 pub async fn list_installed_bundle_ids(
     device_ip: &str,
     mdns_ip: Option<&str>,
+    port: i64,
     pairing_bytes: &[u8],
 ) -> anyhow::Result<std::collections::HashSet<String>> {
     let (mut handle, mut handshake) =
-        open_cdtunnel_preferring_mdns(device_ip, mdns_ip, pairing_bytes).await?;
+        open_cdtunnel_preferring_mdns(device_ip, mdns_ip, port, pairing_bytes).await?;
 
     let mut instproxy = InstallationProxyClient::connect_rsd(&mut handle, &mut handshake)
         .await
@@ -157,11 +247,12 @@ pub async fn list_installed_bundle_ids(
 pub async fn uninstall_app(
     device_ip: &str,
     mdns_ip: Option<&str>,
+    port: i64,
     pairing_bytes: &[u8],
     bundle_id: &str,
 ) -> anyhow::Result<()> {
     let (mut handle, mut handshake) =
-        open_cdtunnel_preferring_mdns(device_ip, mdns_ip, pairing_bytes).await?;
+        open_cdtunnel_preferring_mdns(device_ip, mdns_ip, port, pairing_bytes).await?;
 
     let mut instproxy = InstallationProxyClient::connect_rsd(&mut handle, &mut handshake)
         .await
@@ -180,9 +271,10 @@ pub async fn uninstall_app(
 /// Connect to a device, verify the pairing file, and return its UDID and name via lockdown
 pub async fn fetch_device_identity(
     device_ip: &str,
+    port: i64,
     pairing_bytes: &[u8],
 ) -> anyhow::Result<(String, String)> {
-    let (mut handle, mut handshake) = open_cdtunnel(device_ip, pairing_bytes).await?;
+    let (mut handle, mut handshake) = open_cdtunnel(device_ip, port, pairing_bytes).await?;
 
     let mut lockdown = handshake
         .connect::<LockdownClient>(&mut handle)
@@ -208,37 +300,38 @@ pub async fn fetch_device_identity(
     Ok((udid, name))
 }
 
-/// TCP-level reachability check on port 49152 against a single address.
+/// TCP-level reachability check against a single address and the device pairing port.
 /// Returns round-trip ms.
-async fn tcp_ping_one(ip: &str) -> anyhow::Result<u64> {
+async fn tcp_ping_one(ip: &str, port: i64) -> anyhow::Result<u64> {
+    let port = u16::try_from(port).map_err(|_| anyhow::anyhow!("Invalid Remote Pairing port: {port}"))?;
     let start = std::time::Instant::now();
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        tokio::net::TcpStream::connect((ip, 49152u16)),
+        tokio::net::TcpStream::connect((ip, port)),
     )
     .await
-    .map_err(|_| anyhow::anyhow!("TCP connect to {ip}:49152 timed out"))?
-    .map_err(|e| anyhow::anyhow!("TCP connect to {ip}:49152 failed: {e}"))?;
+    .map_err(|_| anyhow::anyhow!("TCP connect to {ip}:{port} timed out"))?
+    .map_err(|e| anyhow::anyhow!("TCP connect to {ip}:{port} failed: {e}"))?;
     Ok(start.elapsed().as_millis() as u64)
 }
 
-/// TCP-level reachability check on port 49152, preferring the mDNS-discovered
+/// TCP-level reachability check on the device pairing port, preferring the mDNS-discovered
 /// LAN IP and falling back to the manually configured IP when that fails. This
 /// mirrors `open_cdtunnel_preferring_mdns` so a stale mDNS address never blocks
 /// an operation that would have succeeded over the manual IP.
-pub async fn tcp_ping(device_ip: &str, mdns_ip: Option<&str>) -> anyhow::Result<u64> {
+pub async fn tcp_ping(device_ip: &str, mdns_ip: Option<&str>, port: i64) -> anyhow::Result<u64> {
     if let Some(ip) = mdns_ip.filter(|&m| m != device_ip) {
-        match tcp_ping_one(ip).await {
+        match tcp_ping_one(ip, port).await {
             Ok(ms) => return Ok(ms),
             Err(e) => {
                 info!("mDNS IP {ip} unreachable ({e}); falling back to manual IP {device_ip}");
-                return tcp_ping_one(device_ip).await.map_err(|manual_err| {
+                return tcp_ping_one(device_ip, port).await.map_err(|manual_err| {
                     anyhow::anyhow!("{manual_err} (mDNS IP also unreachable: {e})")
                 });
             }
         }
     }
-    tcp_ping_one(device_ip).await
+    tcp_ping_one(device_ip, port).await
 }
 
 /// Parse a pairing plist to confirm it is structurally valid.
@@ -482,9 +575,16 @@ pub struct IpaInfo {
     pub version: Option<String>,
 }
 
-pub fn read_ipa_info(ipa_bytes: &[u8]) -> anyhow::Result<IpaInfo> {
-    use std::io::Read;
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(ipa_bytes))
+pub fn read_ipa_info_from_path(path: &Path) -> anyhow::Result<IpaInfo> {
+    use std::io::{Read, Seek};
+
+    let mut file = std::fs::File::open(path)?;
+    anyhow::ensure!(file.metadata()?.len() > 0, "IPA file is empty");
+    let mut magic = [0; 4];
+    file.read_exact(&mut magic)?;
+    anyhow::ensure!(magic == [0x50, 0x4B, 0x03, 0x04], "File does not look like a valid IPA");
+    file.rewind()?;
+    let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| anyhow::anyhow!("IPA is not a valid zip: {e}"))?;
 
     // Find Payload/<Something>.app/Info.plist (only the top-level one).
@@ -495,6 +595,7 @@ pub fn read_ipa_info(ipa_bytes: &[u8]) -> anyhow::Result<IpaInfo> {
                 .by_index(i)
                 .map_err(|e| anyhow::anyhow!("zip entry {i}: {e}"))?
                 .name()
+                .map_err(|e| anyhow::anyhow!("zip entry {i} name: {e}"))?
                 .to_string();
             if let Some(rest) = name.strip_prefix("Payload/") {
                 if let Some((app_dir, tail)) = rest.split_once('/') {
@@ -563,13 +664,15 @@ pub async fn install_ipa(
     encrypted_spd: &[u8],
     device_ip: &str,
     mdns_ip: Option<&str>,
+    port: i64,
     device_name: &str,
     device_udid: &str,
     encrypted_pairing: &[u8],
     ipa_path: &str,
+    require_newer_profile: bool,
     anisette_url: &str,
     progress_cb: impl Fn(u64, &'static str) + Send + 'static,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<(String, chrono::DateTime<chrono::Utc>)> {
     let db_storage = DbStorage::load(pool.clone(), &account_storage_prefix(apple_id))
         .await
         .map_err(|e| anyhow::anyhow!("Storage load failed: {e}"))?;
@@ -580,6 +683,7 @@ pub async fn install_ipa(
         SideloaderBuilder::new(dev_session, apple_id.to_string())
             .team_selection(TeamSelection::First)
             .max_certs_behavior(MaxCertsBehavior::Revoke)
+            .extensions_behavior(ExtensionsBehaviorSelection::Fixed(ExtensionsBehavior::ReuseMain))
             .storage(Box::new(db_storage))
             .machine_name("jas".to_string())
             .build();
@@ -589,7 +693,7 @@ pub async fn install_ipa(
         .map_err(|_| anyhow::anyhow!("Failed to decrypt pairing file"))?;
 
     let (mut handle, mut handshake) =
-        open_cdtunnel_preferring_mdns(device_ip, mdns_ip, &pairing_bytes).await?;
+        open_cdtunnel_preferring_mdns(device_ip, mdns_ip, port, &pairing_bytes).await?;
 
     let team = sideloader
         .get_team()
@@ -606,13 +710,22 @@ pub async fn install_ipa(
         .sign_app(
             PathBuf::from(ipa_path),
             Some(team),
-            true,
             None::<fn(f32) -> std::future::Ready<()>>,
-            None,
-            None,
+            Some(&pairing_bytes),
+            Some(device_udid),
         )
         .await
         .map_err(|e| anyhow::anyhow!("sign_app failed: {e}"))?;
+
+    let bytes = tokio::fs::read(signed_path.join("embedded.mobileprovision")).await?;
+    let expected = profile_details(&bytes)?;
+    let previous = if require_newer_profile {
+        let mut misagent = MisagentClient::connect_rsd(&mut handle, &mut handshake).await
+            .map_err(|e| anyhow::anyhow!("Misagent connect failed: {e:?}"))?;
+        previous_expiry(&expected, &installed_profiles(&mut misagent).await?)
+    } else {
+        None
+    };
 
     let real_bundle_id = {
         let p = signed_path.clone();
@@ -710,8 +823,22 @@ pub async fn install_ipa(
         .await
         .map_err(|e| anyhow::anyhow!("instproxy install failed: {e:?}"))?;
 
+    progress_cb(100, "verifying");
+    let apps = instproxy
+        .get_apps(None, Some(vec![real_bundle_id.clone()]))
+        .await
+        .map_err(|e| anyhow::anyhow!("Could not verify the installed app: {e:?}"))?;
+    anyhow::ensure!(
+        apps.contains_key(&real_bundle_id),
+        "The installed app was not found on the device"
+    );
+    let mut misagent = MisagentClient::connect_rsd(&mut handle, &mut handshake).await
+        .map_err(|e| anyhow::anyhow!("Misagent connect failed: {e:?}"))?;
+    let installed = installed_profiles(&mut misagent).await?;
+    let verified_expiry = verify_installed_profile(&expected, previous, &installed)?;
+
     info!("Install complete");
-    Ok(real_bundle_id)
+    Ok((real_bundle_id, verified_expiry))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -722,10 +849,11 @@ pub async fn refresh_provisioning_profile(
     encrypted_spd: &[u8],
     device_ip: &str,
     mdns_ip: Option<&str>,
+    port: i64,
     encrypted_pairing: &[u8],
     bundle_id: &str,
     anisette_url: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
     let mut dev_session = get_dev_session(pool, apple_id, encrypted_spd, crypto, anisette_url).await?;
 
     let teams = dev_session
@@ -761,7 +889,7 @@ pub async fn refresh_provisioning_profile(
         .map_err(|_| anyhow::anyhow!("Failed to decrypt pairing file"))?;
 
     let (mut handle, mut handshake) =
-        open_cdtunnel_preferring_mdns(device_ip, mdns_ip, &pairing_bytes).await?;
+        open_cdtunnel_preferring_mdns(device_ip, mdns_ip, port, &pairing_bytes).await?;
 
     info!("Connecting Misagent");
     let mut misagent = MisagentClient::connect_rsd(&mut handle, &mut handshake)
@@ -769,6 +897,11 @@ pub async fn refresh_provisioning_profile(
         .map_err(|e| anyhow::anyhow!("Misagent connect failed: {e:?}"))?;
 
     let profile_bytes: Vec<u8> = profile.encoded_profile.as_ref().to_vec();
+    let expected = profile_details(&profile_bytes)
+        .map_err(|e| RefreshVerificationError(e.to_string()))?;
+    let installed = installed_profiles(&mut misagent).await
+        .map_err(|e| RefreshVerificationError(e.to_string()))?;
+    let previous = previous_expiry(&expected, &installed);
     info!(
         "Installing provisioning profile {} ({} bytes)",
         profile.uuid,
@@ -779,6 +912,10 @@ pub async fn refresh_provisioning_profile(
         .await
         .map_err(|e| anyhow::anyhow!("Misagent install failed: {e:?}"))?;
 
-    info!("Refresh complete");
-    Ok(())
+    let installed = installed_profiles(&mut misagent).await
+        .map_err(|e| RefreshVerificationError(e.to_string()))?;
+    let expires_at = verify_installed_profile(&expected, previous, &installed)
+        .map_err(|e| RefreshVerificationError(e.to_string()))?;
+    info!("Refresh verified; expires {expires_at}");
+    Ok(expires_at)
 }

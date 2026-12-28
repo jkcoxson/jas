@@ -77,6 +77,7 @@ async fn check_and_enqueue(state: &AppState) {
         let installed = match crate::server::sideload::list_installed_bundle_ids(
             &device.ip,
             device.mdns_ip.as_deref(),
+            device.port,
             &pairing_bytes,
         )
         .await
@@ -160,7 +161,10 @@ pub async fn run_workers(state: AppState, mut rx: mpsc::Receiver<JobRequest>) {
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(workers));
 
     while let Some(req) = rx.recv().await {
-        let permit = semaphore.clone().acquire_owned().await.unwrap();
+        let permit = tokio::select! {
+            permit = semaphore.clone().acquire_owned() => permit.unwrap(),
+            _ = wait_for_cancellation(&state, &req.job_id) => continue,
+        };
         let state = state.clone();
 
         tokio::spawn(async move {
@@ -180,23 +184,50 @@ async fn execute_job(state: AppState, req: JobRequest) {
         }
     );
 
-    if let Err(e) = db::update_job_status(&state.db, job_id, "running", None).await {
-        error!("Job {job_id}: failed to mark running: {e}");
-        return;
+    match db::update_job_status(&state.db, job_id, "running", None).await {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(e) => {
+            error!("Job {job_id}: failed to mark running: {e}");
+            return;
+        }
     }
 
-    let result = run_job(&state, &req).await;
+    let result = tokio::select! {
+        _ = wait_for_cancellation(&state, job_id) => {
+            info!("Job {job_id} cancelled");
+            return;
+        }
+        result = run_job(&state, &req) => result,
+    };
 
     match result {
         Ok(real_bundle_id) => {
-            let _ = db::update_job_status(&state.db, job_id, "done", None).await;
-            let _ = db::mark_app_installed(&state.db, &req.app_id, &real_bundle_id).await;
-            info!("Job {job_id} complete (bundle id: {real_bundle_id})");
+            if matches!(
+                db::update_job_status(&state.db, job_id, "done", None).await,
+                Ok(true)
+            ) {
+                let _ = db::mark_app_installed(&state.db, &req.app_id, &real_bundle_id).await;
+                info!("Job {job_id} complete (bundle id: {real_bundle_id})");
+            }
         }
         Err(e) => {
             let msg = e.to_string();
             error!("Job {job_id} failed: {msg}");
             let _ = db::update_job_status(&state.db, job_id, "failed", Some(&msg)).await;
+        }
+    }
+}
+
+async fn wait_for_cancellation(state: &AppState, job_id: &str) {
+    let mut ticker = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        ticker.tick().await;
+        match db::get_job(&state.db, job_id).await {
+            Ok(Some(job)) if job.status == "cancelled" => return,
+            Ok(None) => return,
+            Err(e) => warn!("Job {job_id}: failed to check cancellation: {e}"),
+            _ => {}
         }
     }
 }
@@ -231,16 +262,19 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
             &account_row.session_blob,
             &device.ip,
             device.mdns_ip.as_deref(),
+            device.port,
             &device.pairing_blob,
             &app.bundle_id,
             &anisette_url,
         )
         .await
         {
-            Ok(()) => {
-                let _ = db::update_job_progress(&state.db, &job_id, 100, "refreshing").await;
+            Ok(expires_at) => {
+                let stage = format!("Verified; expires {expires_at}");
+                let _ = db::update_job_progress(&state.db, &job_id, 100, &stage).await;
                 return Ok(app.bundle_id);
             }
+            Err(e) if e.is::<crate::server::sideload::RefreshVerificationError>() => return Err(e),
             Err(e) => {
                 warn!("Job {job_id}: profile refresh failed, falling back to full install: {e}");
             }
@@ -248,7 +282,7 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
     }
 
     let ipa_path = match &req.kind {
-        JobKind::Install { ipa_path } => ipa_path.clone(),
+        JobKind::Install { ipa_path, .. } => ipa_path.clone(),
         JobKind::Refresh => {
             let app = db::get_app(&state.db, &req.app_id)
                 .await?
@@ -260,17 +294,19 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
 
     let db = state.db.clone();
     let job_id = req.job_id.clone();
-    crate::server::sideload::install_ipa(
+    let (bundle_id, verified_expiry) = crate::server::sideload::install_ipa(
         &state.db,
         &state.crypto,
         &account_row.apple_id,
         &account_row.session_blob,
         &device.ip,
         device.mdns_ip.as_deref(),
+        device.port,
         &device.name,
         &device.udid,
         &device.pairing_blob,
         &ipa_path,
+        matches!(req.kind, JobKind::Refresh),
         &anisette_url,
         move |progress, stage| {
             let db = db.clone();
@@ -282,5 +318,8 @@ async fn run_job(state: &AppState, req: &JobRequest) -> anyhow::Result<String> {
             });
         },
     )
-    .await
+    .await?;
+    let stage = format!("Verified; expires {verified_expiry}");
+    let _ = db::update_job_progress(&state.db, &req.job_id, 100, &stage).await;
+    Ok(bundle_id)
 }

@@ -96,11 +96,12 @@ pub async fn get_device(pool: &SqlitePool, id: &str) -> sqlx::Result<Option<Devi
     .await
 }
 
-pub async fn update_device_mdns_ip(pool: &SqlitePool, id: &str, ip: &str) -> sqlx::Result<()> {
+pub async fn update_device_mdns_ip(pool: &SqlitePool, id: &str, ip: &str, port: i64) -> sqlx::Result<()> {
     let now = chrono::Utc::now().timestamp();
     sqlx::query!(
-        "UPDATE devices SET mdns_ip = ?, mdns_seen_at = ? WHERE id = ?",
+        "UPDATE devices SET mdns_ip = ?, port = ?, mdns_seen_at = ? WHERE id = ?",
         ip,
+        port,
         now,
         id
     )
@@ -241,8 +242,8 @@ pub async fn get_app(pool: &SqlitePool, id: &str) -> sqlx::Result<Option<AppRow>
 /// when a conflict occurs and the pre-existing row's id is kept).
 /// installed_at isn't updated until confirmed install
 #[allow(clippy::too_many_arguments)]
-pub async fn upsert_app(
-    pool: &SqlitePool,
+pub async fn upsert_app<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
     id: &str,
     device_id: &str,
     bundle_id: &str,
@@ -268,7 +269,7 @@ pub async fn upsert_app(
         ipa_path,
         account_id
     )
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await?;
     Ok(actual_id)
 }
@@ -472,7 +473,10 @@ pub async fn update_job_progress(
     progress: i64,
     stage: &str,
 ) -> sqlx::Result<()> {
-    sqlx::query("UPDATE jobs SET progress = ?, stage = ? WHERE id = ?")
+    sqlx::query(
+        "UPDATE jobs SET progress = ?, stage = ? WHERE id = ? AND status = 'running' \
+         AND (stage IS NULL OR stage NOT LIKE 'Verified;%')",
+    )
         .bind(progress)
         .bind(stage)
         .bind(id)
@@ -481,14 +485,19 @@ pub async fn update_job_progress(
     Ok(())
 }
 
-pub async fn insert_job(pool: &SqlitePool, id: &str, app_id: &str, kind: &str) -> sqlx::Result<()> {
+pub async fn insert_job<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    id: &str,
+    app_id: &str,
+    kind: &str,
+) -> sqlx::Result<()> {
     sqlx::query!(
         "INSERT INTO jobs (id, app_id, kind, status) VALUES (?, ?, ?, 'queued')",
         id,
         app_id,
         kind
     )
-    .execute(pool)
+    .execute(executor)
     .await?;
     Ok(())
 }
@@ -498,29 +507,46 @@ pub async fn update_job_status(
     id: &str,
     status: &str,
     error: Option<&str>,
-) -> sqlx::Result<()> {
+) -> sqlx::Result<bool> {
     let now = chrono::Utc::now().timestamp();
-    if status == "running" {
-        sqlx::query!(
-            "UPDATE jobs SET status = ?, started_at = ? WHERE id = ?",
-            status,
-            now,
-            id
-        )
-        .execute(pool)
-        .await?;
+    let result = if status == "running" {
+        sqlx::query("UPDATE jobs SET status = ?, started_at = ? WHERE id = ? AND status = 'queued'")
+            .bind(status)
+            .bind(now)
+            .bind(id)
+            .execute(pool)
+            .await?
     } else {
-        sqlx::query!(
-            "UPDATE jobs SET status = ?, error = ?, finished_at = ? WHERE id = ?",
-            status,
-            error,
-            now,
-            id
-        )
-        .execute(pool)
-        .await?;
-    }
-    Ok(())
+        sqlx::query("UPDATE jobs SET status = ?, error = ?, finished_at = ? WHERE id = ? AND status = 'running'")
+            .bind(status)
+            .bind(error)
+            .bind(now)
+            .bind(id)
+            .execute(pool)
+            .await?
+    };
+    Ok(result.rows_affected() > 0)
+}
+
+pub async fn cancel_job(pool: &SqlitePool, id: &str) -> sqlx::Result<bool> {
+    let result = sqlx::query(
+        "UPDATE jobs SET status = 'cancelled', finished_at = ? WHERE id = ? AND status IN ('queued', 'running')",
+    )
+    .bind(chrono::Utc::now().timestamp())
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+pub async fn delete_finished_job(pool: &SqlitePool, id: &str) -> sqlx::Result<bool> {
+    let result = sqlx::query(
+        "DELETE FROM jobs WHERE id = ? AND status IN ('done', 'failed', 'cancelled')",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
 }
 
 pub async fn apps_needing_refresh(

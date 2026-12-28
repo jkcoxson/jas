@@ -1,7 +1,7 @@
 #[cfg(feature = "ssr")]
 #[tokio::main]
 async fn main() {
-    use axum::Router;
+    use axum::{extract::DefaultBodyLimit, Router};
     use leptos::prelude::*;
     use leptos_axum::{generate_route_list, LeptosRoutes};
     use tokio::sync::mpsc;
@@ -59,6 +59,9 @@ async fn main() {
     let (job_tx, job_rx) = mpsc::channel::<jas::server::state::JobRequest>(256);
 
     let app_state = AppState::new(pool, config.clone(), key, job_tx, anisette_url);
+    let _upload_lock = jas::server::upload::initialize(&app_state)
+        .await
+        .expect("Failed to initialize IPA upload storage");
 
     // Spawn the refresh scheduler.
     {
@@ -97,6 +100,22 @@ async fn main() {
         let state = app_state.clone();
         let leptos_options = leptos_options.clone();
         let app = Router::new()
+            .merge(
+                Router::new()
+                    .route(
+                        "/api/devices/{device_id}/pairing",
+                        axum::routing::get(jas::server::export_pairing_file),
+                    )
+                    .route(
+                        "/api/devices/{device_id}/install",
+                        axum::routing::post(jas::server::upload::install),
+                    )
+                    .route(
+                        "/api/certificates/download",
+                        axum::routing::post(jas::server::download_certificate),
+                    )
+                    .with_state(app_state.clone()),
+            )
             .leptos_routes_with_context(
                 &leptos_options,
                 routes,
@@ -109,6 +128,7 @@ async fn main() {
                 },
             )
             .fallback(leptos_axum::file_and_error_handler(jas::app::shell))
+            .layer(DefaultBodyLimit::disable())
             .with_state(leptos_options);
 
         info!("Listening on http://{addr}");

@@ -1,9 +1,9 @@
 use leptos::prelude::*;
 use leptos_router::hooks::use_params_map;
 
-use crate::app::components::{confirm, round_up_duration};
+use crate::app::components::{confirm, round_up_duration, JobStage};
 use crate::app::{
-    ChangeDeviceIp, DeleteApp, ExportPairing, InstallIpa, ReconcileApps, RefreshApp, RefreshDevice,
+    ChangeDeviceIp, DeleteApp, ReconcileApps, RefreshApp, RefreshDevice,
     ReimportPairing, SetRefreshEnabled, get_device_info, job_status, list_accounts, list_apps,
     probe_device,
 };
@@ -102,24 +102,6 @@ fn ConnectionBadge(device_id: Signal<String>) -> impl IntoView {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
-fn trigger_pairing_download(bytes_b64: &str) {
-    use wasm_bindgen::JsCast;
-
-    let data_url = format!("data:application/octet-stream;base64,{bytes_b64}");
-    let Some(window) = web_sys::window() else { return };
-    let Some(document) = window.document() else { return };
-    let Ok(el) = document.create_element("a") else { return };
-    let Ok(a) = el.dyn_into::<web_sys::HtmlAnchorElement>() else { return };
-    a.set_href(&data_url);
-    a.set_download("pairingFile.plist");
-    if let Some(body) = document.body() {
-        let _ = body.append_child(&a);
-        a.click();
-        let _ = body.remove_child(&a);
-    }
-}
-
 // ── DeviceManagementCard ─────────────────────────────────────────────────────
 // Extracted into its own component to keep DeviceDetail's view type shallow
 // enough for the compiler's query-depth limit.
@@ -130,7 +112,6 @@ fn DeviceManagementCard(
     on_device_changed: Callback<()>,
     on_installed: Callback<()>,
 ) -> impl IntoView {
-    let export_action = ServerAction::<ExportPairing>::new();
     let reimport_action = ServerAction::<ReimportPairing>::new();
     let change_ip_action = ServerAction::<ChangeDeviceIp>::new();
 
@@ -145,13 +126,6 @@ fn DeviceManagementCard(
         if let Some(Ok(())) = change_ip_action.value().get() {
             on_device_changed.run(());
             show_change_ip.set(false);
-        }
-    });
-
-    Effect::new(move |_| {
-        if let Some(Ok(ref _b64)) = export_action.value().get() {
-            #[cfg(target_arch = "wasm32")]
-            trigger_pairing_download(_b64);
         }
     });
 
@@ -173,26 +147,13 @@ fn DeviceManagementCard(
 
             // Export pairing
             <div class="device-mgmt-row">
-                <ActionForm action=export_action>
-                    <input type="hidden" name="device_id" value=move || did.get() />
-                    <button type="submit" class="btn btn-secondary">
-                        "Export Pairing"
-                    </button>
-                </ActionForm>
-                {move || {
-                    export_action
-                        .value()
-                        .get()
-                        .map(|r| match r {
-                            Ok(_) => {
-                                view! { <span class="success">"Download started."</span> }
-                                    .into_any()
-                            }
-                            Err(e) => {
-                                view! { <span class="error">{e.to_string()}</span> }.into_any()
-                            }
-                        })
-                }}
+                <a
+                    class="btn btn-secondary"
+                    href=move || format!("/api/devices/{}/pairing", did.get())
+                    download="pairingFile.plist"
+                >
+                    "Export Pairing"
+                </a>
             </div>
 
             // Change IP
@@ -277,9 +238,9 @@ fn DeviceManagementCard(
                                 type="file"
                                 accept=".plist"
                                 on:change=move |e| {
-                                    #[cfg(target_arch = "wasm32")]
-                                    read_file_b64(e, pairing_b64, pairing_file_status);
-                                    #[cfg(not(target_arch = "wasm32"))]
+                                    #[cfg(feature = "hydrate")]
+                                    read_pairing_file_b64(e, pairing_b64, pairing_file_status);
+                                    #[cfg(not(feature = "hydrate"))]
                                     {
                                         let _ = e;
                                     }
@@ -720,22 +681,20 @@ pub fn DeviceDetail() -> impl IntoView {
 
 #[component]
 fn InstallForm(device_id: Signal<String>, #[prop(into)] on_install: Callback<()>) -> impl IntoView {
+    #[cfg(not(feature = "hydrate"))]
+    let _ = device_id;
     let accounts = Resource::new(|| (), |_| list_accounts());
-    let install_action = ServerAction::<InstallIpa>::new();
+    let file_input = NodeRef::<leptos::html::Input>::new();
+    let has_file = RwSignal::new(false);
+    let uploading = RwSignal::new(false);
+    let install_result = RwSignal::<Option<Result<String, String>>>::new(None);
 
-    let ipa_b64 = RwSignal::new(String::new());
     let file_status = RwSignal::new(String::new());
     let account_id = RwSignal::new(String::new());
     let store = RwSignal::new(true);
     let active_job = RwSignal::<Option<String>>::new(None);
 
-    Effect::new(move |_| {
-        if let Some(Ok(ref id)) = install_action.value().get() {
-            active_job.set(Some(id.clone()));
-        }
-    });
-
-    let can_submit = move || !ipa_b64.get().is_empty() && !account_id.get().is_empty();
+    let can_submit = move || has_file.get() && !account_id.get().is_empty() && !uploading.get();
 
     view! {
         <div>
@@ -755,7 +714,7 @@ fn InstallForm(device_id: Signal<String>, #[prop(into)] on_install: Callback<()>
                                 .map(|r| {
                                     let accs = r.unwrap_or_default();
                                     view! {
-                                        <select on:change=move |e| {
+                                        <select prop:disabled=uploading on:change=move |e| {
                                             account_id.set(event_target_value(&e))
                                         }>
                                             <option value="">"- Select Account -"</option>
@@ -782,12 +741,18 @@ fn InstallForm(device_id: Signal<String>, #[prop(into)] on_install: Callback<()>
                     <input
                         type="file"
                         accept=".ipa"
+                        node_ref=file_input
+                        prop:disabled=uploading
                         on:change=move |e| {
-                            #[cfg(target_arch = "wasm32")]
-                            read_file_b64(e, ipa_b64, file_status);
-                            #[cfg(not(target_arch = "wasm32"))]
+                            let _ = e;
+                            #[cfg(feature = "hydrate")]
                             {
-                                let _ = e;
+                                let file = file_input.get()
+                                    .and_then(|input| input.files())
+                                    .and_then(|files| files.get(0));
+                                has_file.set(file.is_some());
+                                file_status.set(file.map(|file| file.name()).unwrap_or_default());
+                                install_result.set(None);
                             }
                         }
                     /> <small>{file_status}</small>
@@ -796,6 +761,7 @@ fn InstallForm(device_id: Signal<String>, #[prop(into)] on_install: Callback<()>
                     <input
                         type="checkbox"
                         prop:checked=store
+                        prop:disabled=uploading
                         on:change=move |e| store.set(event_target_checked(&e))
                     />
                     " Store IPA for auto-refresh"
@@ -808,23 +774,40 @@ fn InstallForm(device_id: Signal<String>, #[prop(into)] on_install: Callback<()>
                     if !can_submit() {
                         return;
                     }
-                    install_action
-                        .dispatch(InstallIpa {
-                            device_id: device_id.get_untracked(),
-                            account_id: account_id.get_untracked(),
-                            ipa_bytes_b64: ipa_b64.get_untracked(),
-                            store: store.get_untracked(),
+                    #[cfg(feature = "hydrate")]
+                    {
+                        let Some(file) = file_input.get()
+                            .and_then(|input| input.files())
+                            .and_then(|files| files.get(0)) else {
+                            return;
+                        };
+                        let device = device_id.get_untracked();
+                        let account = account_id.get_untracked();
+                        let store_ipa = store.get_untracked();
+                        uploading.set(true);
+                        install_result.set(None);
+                        leptos::task::spawn_local(async move {
+                            let result = upload_ipa(file, &device, &account, store_ipa).await;
+                            if let Ok(id) = &result {
+                                active_job.set(Some(id.clone()));
+                                if let Some(input) = file_input.get() {
+                                    input.set_value("");
+                                }
+                                has_file.set(false);
+                                file_status.set(String::new());
+                            }
+                            install_result.set(Some(result));
+                            uploading.set(false);
                         });
+                    }
                 }
             >
-                "Install"
+                {move || if uploading.get() { "Uploading…" } else { "Install" }}
             </button>
         </div>
 
         {move || {
-            install_action
-                .value()
-                .get()
+            install_result.get()
                 .map(|r| match r {
                     Err(e) => {
                         view! {
@@ -851,10 +834,8 @@ fn InstallForm(device_id: Signal<String>, #[prop(into)] on_install: Callback<()>
     }
 }
 
-// ── File reader helper ────────────────────────────────────────────────────────
-
-#[cfg(target_arch = "wasm32")]
-fn read_file_b64(e: leptos::ev::Event, out: RwSignal<String>, status: RwSignal<String>) {
+#[cfg(feature = "hydrate")]
+fn read_pairing_file_b64(e: leptos::ev::Event, out: RwSignal<String>, status: RwSignal<String>) {
     use wasm_bindgen::closure::Closure;
     use wasm_bindgen::JsCast;
 
@@ -886,6 +867,43 @@ fn read_file_b64(e: leptos::ev::Event, out: RwSignal<String>, status: RwSignal<S
     cb.forget();
 }
 
+#[cfg(feature = "hydrate")]
+async fn upload_ipa(
+    file: web_sys::File,
+    device_id: &str,
+    account_id: &str,
+    store: bool,
+) -> Result<String, String> {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen_futures::JsFuture;
+
+    let url = format!(
+        "/api/devices/{}/install?account_id={}&store={store}",
+        js_sys::encode_uri_component(device_id),
+        js_sys::encode_uri_component(account_id),
+    );
+    let options = web_sys::RequestInit::new();
+    options.set_method("POST");
+    options.set_body_opt_blob(Some(&file));
+    let request = web_sys::Request::new_with_str_and_init(&url, &options)
+        .map_err(|error| format!("Could not start upload: {error:?}"))?;
+    let window = web_sys::window().ok_or("Browser window unavailable")?;
+    let response = JsFuture::from(window.fetch_with_request(&request))
+        .await
+        .map_err(|_| "Upload failed. Check your connection and try again.".to_string())?
+        .dyn_into::<web_sys::Response>()
+        .map_err(|_| "Invalid upload response".to_string())?;
+    let body = JsFuture::from(response.text().map_err(|error| format!("{error:?}"))?)
+        .await
+        .map_err(|_| "Could not read upload response".to_string())?
+        .as_string()
+        .ok_or("Empty upload response")?;
+    if !response.ok() {
+        return Err(format!("HTTP {}: {body}", response.status()));
+    }
+    serde_json::from_str(&body).map_err(|error| format!("Invalid upload response: {error}"))
+}
+
 // ── JobProgress ───────────────────────────────────────────────────────────────
 
 #[component]
@@ -903,7 +921,7 @@ fn JobProgress(
     let is_done = move || {
         job.get()
             .and_then(|r| r.ok())
-            .map(|j| j.status == "done" || j.status == "failed")
+            .map(|j| matches!(j.status.as_str(), "done" | "failed" | "cancelled"))
             .unwrap_or(false)
     };
 
@@ -956,16 +974,18 @@ fn JobProgress(
                                     _ => "job-badge job-queued",
                                 };
                                 let is_running = j.status == "running";
+                                let show_stage = is_running || (j.status == "done"
+                                    && j.stage.as_deref().is_some_and(|s| s.starts_with("Verified;")));
                                 let progress = j.progress;
                                 let stage = j.stage.clone();
                                 view! {
                                     <span class=badge_class>{j.status.clone()}</span>
-                                    {is_running
+                                    {show_stage
                                         .then(|| {
                                             stage
                                                 .map(|s| {
                                                     view! {
-                                                        <span class="job-stage">" - " {s}</span>
+                                                        <span class="job-stage">" - " <JobStage stage=s /></span>
                                                     }
                                                 })
                                         })}

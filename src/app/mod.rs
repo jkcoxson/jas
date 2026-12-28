@@ -344,7 +344,12 @@ pub async fn register_device(
         .map_err(|e| ServerFnError::new(format!("Invalid base64: {e}")))?;
 
     // Connect to the device, verify the pairing file, and auto-fetch its identity.
-    let (udid, name) = sideload::fetch_device_identity(&ip, &pairing_bytes)
+    let port = i64::from(
+        crate::server::mdns::discover_port(&ip, &pairing_bytes, &state.config.discovery)
+            .await
+            .unwrap_or(49152),
+    );
+    let (udid, name) = sideload::fetch_device_identity(&ip, port, &pairing_bytes)
         .await
         .map_err(|e| ServerFnError::new(format!("Device connection failed: {e}")))?;
 
@@ -352,7 +357,7 @@ pub async fn register_device(
 
     let id = uuid::Uuid::new_v4().to_string();
     db::insert_device(
-        &state.db, &id, &name, &udid, &ip, 49152, &encrypted, "static",
+        &state.db, &id, &name, &udid, &ip, port, &encrypted, "static",
     )
     .await
     .map_err(|e| ServerFnError::new(e.to_string()))?;
@@ -879,6 +884,7 @@ pub async fn list_apps(device_id: String) -> Result<Vec<AppInfo>, ServerFnError>
 
     Ok(rows
         .into_iter()
+        .filter(|r| r.installed_at.is_some())
         .map(|r| AppInfo {
             id: r.id,
             device_id: r.device_id,
@@ -914,7 +920,7 @@ pub async fn reconcile_apps(device_id: String) -> Result<usize, ServerFnError> {
         .map_err(|_| ServerFnError::new("Failed to decrypt pairing"))?;
 
     let installed =
-        sideload::list_installed_bundle_ids(&device.ip, device.mdns_ip.as_deref(), &pairing_bytes)
+        sideload::list_installed_bundle_ids(&device.ip, device.mdns_ip.as_deref(), device.port, &pairing_bytes)
             .await
             .map_err(|e| ServerFnError::new(format!("Device unreachable: {e}")))?;
 
@@ -941,136 +947,6 @@ pub async fn reconcile_apps(device_id: String) -> Result<usize, ServerFnError> {
         }
     }
     Ok(pruned)
-}
-
-#[server]
-pub async fn install_ipa(
-    device_id: String,
-    account_id: String,
-    ipa_bytes_b64: String,
-    store: bool,
-) -> Result<String, ServerFnError> {
-    use crate::server::{
-        db, sideload,
-        state::{AppState, JobKind, JobRequest},
-    };
-    use base64::Engine;
-    use leptos::prelude::use_context;
-
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
-
-    if device_id.is_empty() {
-        return Err(ServerFnError::new(
-            "device_id is empty, form submission bug",
-        ));
-    }
-    if account_id.is_empty() {
-        return Err(ServerFnError::new("account_id is empty, select an account"));
-    }
-
-    // Verify the device exists and is reachable before doing any work. A quick
-    // TCP probe here means a disconnected device fails fast with a clear error
-    // instead of ~10s into a sign+install.
-    let device = db::get_device(&state.db, &device_id)
-        .await
-        .map_err(|e| ServerFnError::new(e.to_string()))?
-        .ok_or_else(|| ServerFnError::new(format!("Device '{device_id}' not found in DB")))?;
-
-    sideload::tcp_ping(&device.ip, device.mdns_ip.as_deref())
-        .await
-        .map_err(|e| {
-            ServerFnError::new(format!(
-                "Device is not reachable ({e}). Make sure it is powered on and on the same network, then try again."
-            ))
-        })?;
-
-    let account_exists = sqlx::query_scalar!(
-        "SELECT COUNT(*) FROM apple_accounts WHERE id = ?",
-        account_id
-    )
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| ServerFnError::new(e.to_string()))?;
-    if account_exists == 0 {
-        return Err(ServerFnError::new(format!(
-            "Account '{account_id}' not found in DB"
-        )));
-    }
-
-    let ipa_bytes = base64::engine::general_purpose::STANDARD
-        .decode(&ipa_bytes_b64)
-        .map_err(|e| ServerFnError::new(format!("Invalid IPA data: {e}")))?;
-
-    if ipa_bytes.is_empty() {
-        return Err(ServerFnError::new(
-            "IPA file is empty, select a valid .ipa before submitting",
-        ));
-    }
-    if ipa_bytes.get(..4) != Some(&[0x50, 0x4B, 0x03, 0x04]) {
-        return Err(ServerFnError::new(
-            "File does not look like a valid IPA (wrong magic bytes)",
-        ));
-    }
-
-    let info = sideload::read_ipa_info(&ipa_bytes)
-        .map_err(|e| ServerFnError::new(format!("Could not read IPA metadata: {e}")))?;
-
-    // Optionally persist the IPA.
-    let ipa_path = if store {
-        let dir = &state.config.storage.ipa_dir;
-        tokio::fs::create_dir_all(dir)
-            .await
-            .map_err(|e| ServerFnError::new(e.to_string()))?;
-        let filename = format!("{dir}/{}.ipa", info.bundle_id);
-        tokio::fs::write(&filename, &ipa_bytes)
-            .await
-            .map_err(|e| ServerFnError::new(e.to_string()))?;
-        Some(filename)
-    } else {
-        let tmp = format!("/tmp/jas_{}.ipa", uuid::Uuid::new_v4());
-        tokio::fs::write(&tmp, &ipa_bytes)
-            .await
-            .map_err(|e| ServerFnError::new(e.to_string()))?;
-        Some(tmp)
-    };
-
-    let proposed_app_id = uuid::Uuid::new_v4().to_string();
-    let app_id = db::upsert_app(
-        &state.db,
-        &proposed_app_id,
-        &device_id,
-        &info.bundle_id,
-        &info.display_name,
-        info.version.as_deref(),
-        ipa_path.as_deref(),
-        Some(&account_id),
-    )
-    .await
-    .map_err(|e| ServerFnError::new(format!("upsert_app failed: {e}")))?;
-
-    let job_id = uuid::Uuid::new_v4().to_string();
-    db::insert_job(&state.db, &job_id, &app_id, "install")
-        .await
-        .map_err(|e| ServerFnError::new(format!("insert_job failed (app_id={app_id}): {e}")))?;
-
-    let ipa_for_job = ipa_path.unwrap_or_default();
-    let req = JobRequest {
-        job_id: job_id.clone(),
-        app_id,
-        device_id: device_id.clone(),
-        account_id,
-        kind: JobKind::Install {
-            ipa_path: ipa_for_job,
-        },
-    };
-
-    state
-        .job_tx
-        .send(req)
-        .await
-        .map_err(|_| ServerFnError::new("Job queue full"))?;
-
-    Ok(job_id)
 }
 
 #[server]
@@ -1194,6 +1070,31 @@ pub async fn list_jobs() -> Result<Vec<QueueEntry>, ServerFnError> {
 }
 
 #[server]
+pub async fn cancel_job(job_id: String) -> Result<(), ServerFnError> {
+    use crate::server::{db, state::AppState};
+
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    db::cancel_job(&state.db, &job_id)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?;
+    Ok(())
+}
+
+#[server]
+pub async fn delete_job(job_id: String) -> Result<(), ServerFnError> {
+    use crate::server::{db, state::AppState};
+
+    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
+    if !db::delete_finished_job(&state.db, &job_id)
+        .await
+        .map_err(|e| ServerFnError::new(e.to_string()))?
+    {
+        return Err(ServerFnError::new("Only finished jobs can be deleted"));
+    }
+    Ok(())
+}
+
+#[server]
 pub async fn job_status(job_id: String) -> Result<JobInfo, ServerFnError> {
     use crate::server::{db, state::AppState};
     use leptos::prelude::use_context;
@@ -1256,6 +1157,7 @@ pub async fn delete_app(app_id: String) -> Result<(), ServerFnError> {
         sideload::uninstall_app(
             &device.ip,
             device.mdns_ip.as_deref(),
+            device.port,
             &pairing_bytes,
             &app.bundle_id,
         )
@@ -1266,27 +1168,6 @@ pub async fn delete_app(app_id: String) -> Result<(), ServerFnError> {
     db::delete_app(&state.db, &app_id)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))
-}
-
-/// Return the decrypted pairing plist as base64 so the client can download it.
-#[server]
-pub async fn export_pairing(device_id: String) -> Result<String, ServerFnError> {
-    use base64::prelude::*;
-    use crate::server::{db, state::AppState};
-    use leptos::prelude::use_context;
-
-    let state = use_context::<AppState>().ok_or_else(|| ServerFnError::new("No state"))?;
-    let device = db::get_device(&state.db, &device_id)
-        .await
-        .map_err(|e| ServerFnError::new(e.to_string()))?
-        .ok_or_else(|| ServerFnError::new("Device not found"))?;
-
-    let bytes = state
-        .crypto
-        .decrypt(&device.pairing_blob)
-        .map_err(|_| ServerFnError::new("Failed to decrypt pairing"))?;
-
-    Ok(BASE64_STANDARD.encode(&bytes))
 }
 
 /// Replace a device's pairing file after validating the new plist.
@@ -1456,7 +1337,7 @@ pub async fn probe_device(device_id: String) -> Result<DeviceProbe, ServerFnErro
         .map_err(|e| ServerFnError::new(e.to_string()))?
         .ok_or_else(|| ServerFnError::new("Device not found"))?;
 
-    let reachable_ms = sideload::tcp_ping(&device.ip, device.mdns_ip.as_deref())
+    let reachable_ms = sideload::tcp_ping(&device.ip, device.mdns_ip.as_deref(), device.port)
         .await
         .ok();
 
